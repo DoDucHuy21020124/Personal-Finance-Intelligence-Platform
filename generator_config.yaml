@@ -1,0 +1,44 @@
+# Personal Finance Intelligence — Generator Config
+
+# Entity counts
+n_users: 120000
+n_merchants: 50000
+n_transactions: 100000
+days_history: 45
+
+end_date: "2026-01-01"
+
+# Skew settings
+# Income segment skew (more meaningful for personal finance scenarios)
+skew_ratio_top_income: 0.75        # fraction of users in the top income segment
+top_income_segment: "5M_to_15M"  # which income_range gets the skew
+skew_ratio_top_categories: 0.70    # 70% transactions thuộc food + shopping + transfer
+
+# Schema evolution
+schema_change_old_ratio: 0.60       # 60% oldest timeline has NULLs, newest 40% has values
+
+# Offline duplicate injection
+duplicate_rate_offline: 0.02       # 2% duplicate transactions
+
+# Streaming event settings
+base_events_per_min: 100
+burst_windows: ["11:30-11:50", "19:30-19:50"]
+burst_multiplier: 30
+
+# Optional streaming duration control
+stream_active_start_hour: 0
+stream_active_hours: 24
+
+# Late arrival settings
+late_arrival_rate: 0.12
+late_delay_min_max: [5, 300]        # minutes
+
+# Streaming duplicate injection
+duplicate_rate_stream: 0.015
+duplicate_delay_seconds: [5, 180]
+
+# Feature refresh settings
+feature_refresh_minutes: 15
+
+# Reproducibility
+random_seed: 42

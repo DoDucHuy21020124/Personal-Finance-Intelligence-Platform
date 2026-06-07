@@ -1,0 +1,563 @@
+# Docker Compose for Personal Finance Intelligence Platform Data Generator with lakehouse storage
+# Includes:
+# - Data generator service
+# - MinIO object storage
+# - Hive Metastore
+# - Trino query engine
+
+x-airflow-common:
+  &airflow-common
+  build:
+    context: .
+    dockerfile: airflow.Dockerfile
+  environment:
+    &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: ''
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: 'true'
+    AIRFLOW__CORE__LOAD_EXAMPLES: 'false'
+    AIRFLOW__LOGGING__DAG_PROCESSOR_MANAGER_LOG_LOCATION: /opt/airflow/logs/dag_processor_manager/dag_processor_manager.log
+    AIRFLOW__DATAHUB__ENABLED: 'true'
+    AIRFLOW_CONN_DATAHUB_REST_DEFAULT: '{"conn_type": "datahub_rest", "host": "http://datahub-gms:8080"}'
+  volumes:
+    - ./output/data_application/airflow/dags:/opt/airflow/dags
+    - ./output/data_application/airflow/logs:/opt/airflow/logs
+    - ./output/data_application/airflow/plugins:/opt/airflow/plugins
+    - ./output/data_application/airflow/data:/opt/airflow/data
+    - ./:/opt/pfip
+  user: "${AIRFLOW_UID:-1004}:0"
+  networks:
+    - financial-net
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+services:
+  # Data Generator Service
+  # data-generator:
+  #   build:
+  #     context: .
+  #     dockerfile: Dockerfile
+  #   container_name: financial-data-generator
+  #   volumes:
+  #     - ./output:/app/output
+  #     - ./stream_output:/app/stream_output
+  #     - ./reports:/app/reports
+  #     - ./generator_config.yaml:/app/generator_config.yaml:ro
+  #   environment:
+  #     - PYTHONUNBUFFERED=1
+  #     - LOG_LEVEL=INFO
+  #   command: python generator.py
+  #   depends_on:
+  #     - minio
+  #     - hive-metastore
+  #     - trino
+  #   networks:
+  #     - financial-net
+
+  # Kafka broker in KRaft mode for CDC events
+  kafka:
+    image: confluentinc/cp-kafka:latest
+    # Remember the difference between container_name and hostname:
+    # + container_name is the name of the container in Docker, which you can use to refer to the container in Docker commands (e.g., docker logs kafka). It must be unique across all containers on the same Docker host.
+    # + hostname is the network name that the container uses to identify itself on the Docker network. It is used for inter-container communication. If not specified, it defaults to the container name.
+    hostname: kafka
+    container_name: kafka
+    ports:
+      - "9092:9092" # Kafka client port
+      - "9093:9093" # Controller port for KRaft mode
+    environment:
+      # These settings configure Kafka to run in KRaft mode (no ZooKeeper)
+      KAFKA_PROCESS_ROLES: controller,broker # Set the node to be both a controller (for cluster management) and a broker (for handling client requests)
+      KAFKA_NODE_ID: 1 # Unique ID for this Kafka node (must be a positive integer)
+      KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093" # Define the controller quorum voters (only one node in this case)
+      # Kafka listeners and advertised listeners
+      # PLAINTEXT_HOST is for external (host machine) connections
+      # PLAINTEXT is for internal (Docker network) connections
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:19092,PLAINTEXT_HOST://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT,CONTROLLER:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      # Advertise different addresses for internal vs external clients
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:19092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1 # In production, this should be at least 3 for fault tolerance
+      # Optional: Set a unique cluster ID for KRaft mode (can be any string, but should be unique if running multiple clusters)
+      CLUSTER_ID: "Mk3OEYBSD34fcwNTJENDM2Qk"
+    volumes:
+      # You can use volumes to persist Kafka data on the host machine, which allows you to keep your data even if the container is removed. This is especially useful for development and testing.
+      # The syntax is: - <host_path>:<container_path>
+      # In this example, we are mapping a local directory ./data to /var/lib/kafka/data inside the container, which is where Kafka stores its data by default.
+      - ./output/data_application/kafka:/var/lib/kafka/data
+      # - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      # The healthcheck tries to connect to the Kafka broker using the internal listener using the command kafka-broker-api-versions.
+      # (The command checks if the broker is responsive and can return its API versions. If it fails, it exits with code 1, which indicates an unhealthy state.)
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:9092 || exit 1"]
+      interval: 10s # Check every 10 seconds
+      timeout: 5s # If the command takes longer than 5 seconds, consider it a failure
+      retries: 5 # After 5 consecutive failures, mark the service as unhealthy
+      start_period: 30s # Give Kafka up to 30 seconds to start before starting health checks
+    networks:
+      - financial-net
+
+  # PostgreSQL source database for CDC (separate from metastore-db)
+  postgres:
+    image: postgres:15
+    hostname: postgres
+    container_name: postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: financial_db
+    command:
+      # Set wal_level to logical for CDC, which is required for Debezium to capture changes from PostgreSQL.
+      - "postgres"
+      - "-c"
+      - "wal_level=logical"
+    volumes:
+      - ./output/data_application/postgres:/var/lib/postgresql/data
+      - ./postgres-init:/docker-entrypoint-initdb.d
+    healthcheck:
+      # Healthcheck uses pg_isready to check if the PostgreSQL server is ready to accept connections. 
+      # It tries to connect as the postgres user, and if it fails, it exits with code 1, indicating an unhealthy state.
+      # You often need to read the documentation of the specific image to find out what command to use for health checks, as it can vary between images and versions.
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s
+    networks:
+      - financial-net
+
+  # ── Airflow Web UI ───────────────────────────────────────────────────────────
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: airflow-webserver
+    command: webserver
+    ports:
+      - "8082:8080"   # Visit http://localhost:8082  (user: airflow / pass: airflow)
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+
+  # ── Airflow Scheduler ────────────────────────────────────────────────────────
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: airflow-scheduler
+    command: scheduler
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD-SHELL", "airflow jobs check --job-type SchedulerJob --hostname $(hostname)"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+
+  # ── One-time DB init + admin user creation ──────────────────────────────────
+  airflow-init:
+    <<: *airflow-common
+    container_name: airflow-init
+    command: version
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_UPGRADE: 'true'
+      _AIRFLOW_WWW_USER_CREATE: 'true'
+      _AIRFLOW_WWW_USER_USERNAME: ${_AIRFLOW_WWW_USER_USERNAME:-airflow}
+      _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:-airflow}
+
+  # It is essentially Kafka Connect with the Debezium connector pre-installed. 
+  # You can also use the official Kafka Connect image and install the Debezium connector manually, but using the pre-built image is more convenient for local development and testing.
+  debezium:
+    image: debezium/connect:2.5
+    hostname: debezium
+    container_name: debezium
+    ports:
+      - "8083:8083"
+    environment:
+      BOOTSTRAP_SERVERS: kafka:19092 # Use internal Docker network listener
+      # The group ID is used by Kafka Connect to manage consumer groups for connectors.
+      GROUP_ID: 1
+      # These topics are used by Kafka Connect to store connector 
+      # + configurations: the settings for each connector you create
+      # + offsets: the progress of each connector in reading the source data (e.g., how much of the PostgreSQL WAL has been processed)
+      # + statuses: the current status of each connector (e.g., running, failed, etc.)
+      CONFIG_STORAGE_TOPIC: debezium_connect_configs
+      OFFSET_STORAGE_TOPIC: debezium_connect_offsets
+      STATUS_STORAGE_TOPIC: debezium_connect_statuses
+      # Set replication factors to 1 for single broker
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8083/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    networks:
+      - financial-net
+
+  schema-registry:
+    image: confluentinc/cp-schema-registry:latest
+    hostname: schema-registry
+    container_name: schema-registry
+    ports:
+      - "8081:8081"
+    environment:
+      SCHEMA_REGISTRY_HOST_NAME: schema-registry
+      SCHEMA_REGISTRY_KAFKASTORE_BOOTSTRAP_SERVERS: kafka:19092
+    depends_on:
+      kafka:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8081/ || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - financial-net
+
+  redpanda-console:
+    image: redpandadata/console:latest
+    hostname: redpanda-console
+    container_name: redpanda-console
+    ports:
+      - "8088:8080"
+    environment:
+      KAFKA_BROKERS: kafka:19092
+      SCHEMAREGISTRY_ENABLED: "true"
+      SCHEMAREGISTRY_URLS: http://schema-registry:8081
+      # These config options enable Kafka Connect integration in Redpanda Console
+      CONNECT_ENABLED: true
+      CONNECT_CLUSTERS_NAME: debezium
+      CONNECT_CLUSTERS_URL: http://debezium:8083
+    depends_on:
+      kafka:
+        condition: service_healthy
+      schema-registry:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8080/admin/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    networks:
+      - financial-net
+
+  # The below is Flink's stuffs: jobmanager for managing the job and taskmanager for executing tasks
+  jobmanager:
+    image: flink:1.19
+    ports:
+      - "8881:8081"
+    command: jobmanager
+    environment:
+      PYTHONPATH: /opt/pfip
+      KAFKA_BROKER: kafka:19092
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      BUCKET: pfip
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+    volumes:
+      - ./:/opt/pfip
+    networks:
+      - financial-net
+
+  taskmanager:
+    image: flink:1.19
+    depends_on:
+      - jobmanager
+    command: taskmanager
+    environment:
+      PYTHONPATH: /opt/pfip
+      KAFKA_BROKER: kafka:19092
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+      BUCKET: pfip
+      FLINK_PROPERTIES: |
+        jobmanager.rpc.address: jobmanager
+        taskmanager.numberOfTaskSlots: 4
+    volumes:
+      - ./:/opt/pfip
+    networks:
+      - financial-net
+
+  # MinIO object storage (S3-compatible)
+  minio:
+    image: minio/minio:latest
+    hostname: minio
+    container_name: minio
+    ports:
+      - "9094:9000"   # S3 API
+      - "9095:9001"   # Web UI  →  http://localhost:9001  (user: minioadmin / minioadmin)
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    command: server /data --console-address ":9001"
+    volumes:
+      - ./output/data_application/minio:/data
+    networks:
+      - financial-net
+
+  # Hive Metastore service
+  hive-metastore:
+    image: 'starburstdata/hive:3.1.2-e.18'
+    hostname: hive-metastore
+    container_name: hive-metastore
+    ports:
+      - '9096:9083' # Access via Thrift protocol
+    environment:
+      HIVE_METASTORE_DRIVER: org.postgresql.Driver
+      HIVE_METASTORE_JDBC_URL: jdbc:postgresql://postgres:5432/financial_db
+      HIVE_METASTORE_USER: postgres
+      HIVE_METASTORE_PASSWORD: postgres
+      S3_ENDPOINT: http://minio:9094
+      S3_ACCESS_KEY: minioadmin
+      S3_SECRET_KEY: minioadmin
+      S3_PATH_STYLE_ACCESS: "true" # Required for MinIO compatibility
+      # Below arguments exist for no reasons, but
+      # we can not live without it
+      REGION: ""
+      GOOGLE_CLOUD_KEY_FILE_PATH: ""
+      AZURE_ADL_CLIENT_ID: ""
+      AZURE_ADL_CREDENTIAL: ""
+      AZURE_ADL_REFRESH_URL: ""
+      AZURE_ABFS_STORAGE_ACCOUNT: ""
+      AZURE_ABFS_ACCESS_KEY: ""
+      AZURE_WASB_STORAGE_ACCOUNT: ""
+      AZURE_ABFS_OAUTH: ""
+      AZURE_ABFS_OAUTH_TOKEN_PROVIDER: ""
+      AZURE_ABFS_OAUTH_CLIENT_ID: ""
+      AZURE_ABFS_OAUTH_SECRET: ""
+      AZURE_ABFS_OAUTH_ENDPOINT: ""
+      AZURE_WASB_ACCESS_KEY: ""
+    depends_on:
+      - postgres
+    networks:
+      - financial-net
+
+  # Trino query engine
+  trino:
+    image: trinodb/trino:480
+    hostname: trino
+    container_name: trino
+    depends_on:
+      - hive-metastore
+    ports:
+      - "9097:8080"   # Web UI + JDBC  →  http://localhost:8080
+    volumes:
+      - ./conf/trino/catalog:/etc/trino/catalog:ro
+    networks:
+      - financial-net
+
+  # ── OpenSearch (search backend for DataHub) ─────────────────────────────────
+  opensearch:
+    image: opensearchproject/opensearch:2.19.3
+    hostname: search
+    container_name: datahub-opensearch
+    environment:
+      discovery.type: single-node
+      DISABLE_SECURITY_PLUGIN: "true"
+      ES_JAVA_OPTS: "-Xms256m -Xmx512m"
+      OPENSEARCH_JAVA_OPTS: "-Xms768m -Xmx1024m"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sS --fail 'http://search:9200/_cluster/health?wait_for_status=yellow&timeout=0s'"]
+      interval: 5s
+      timeout: 15s
+      retries: 10
+      start_period: 60s
+    networks:
+      financial-net:
+        aliases:
+          - search
+
+  # ── DataHub system-update (runs DB migrations + index setup, then exits) ───
+  datahub-system-update:
+    image: acryldata/datahub-upgrade:v1.5.0.6
+    hostname: datahub-system-update
+    container_name: datahub-system-update
+    command: ["-u", "SystemUpdate"]
+    depends_on:
+      kafka:
+        condition: service_healthy
+      opensearch:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      EBEAN_DATASOURCE_URL: "jdbc:postgresql://postgres:5432/datahub"
+      EBEAN_DATASOURCE_DRIVER: "org.postgresql.Driver"
+      EBEAN_DATASOURCE_USERNAME: datahub
+      EBEAN_DATASOURCE_PASSWORD: datahub_password
+      EBEAN_DATASOURCE_HOST: postgres:5432
+      ELASTICSEARCH_HOST: search
+      ELASTICSEARCH_PORT: 9200
+      ELASTICSEARCH_PROTOCOL: http
+      ELASTICSEARCH_USE_SSL: "false"
+      ELASTICSEARCH_IMPLEMENTATION: opensearch
+      ELASTICSEARCH_INDEX_BUILDER_MAPPINGS_REINDEX: "true"
+      ELASTICSEARCH_INDEX_BUILDER_SETTINGS_REINDEX: "true"
+      ELASTICSEARCH_INDEX_BUILDER_REFRESH_INTERVAL_SECONDS: "3"
+      ELASTICSEARCH_BUILD_INDICES_CLONE_INDICES: "false"
+      KAFKA_BOOTSTRAP_SERVER: kafka:19092
+      GRAPH_SERVICE_IMPL: elasticsearch
+      ENTITY_REGISTRY_CONFIG_PATH: /datahub/datahub-gms/resources/entity-registry.yml
+      DATAHUB_SQL_SETUP_ENABLED: "true"
+      DATAHUB_PRECREATE_TOPICS: "true"
+      METADATA_SERVICE_AUTH_ENABLED: "false"
+      DATAHUB_TOKEN_SERVICE_SIGNING_KEY: "WnEdIeTG/VVCLQqGwC/BAkqyY0k+H8NEAtWGejrBI94="
+      DATAHUB_TOKEN_SERVICE_SALT: "YouKnowNothingJohnSnow"
+      DATAHUB_GMS_HOST: datahub-gms
+      DATAHUB_GMS_PORT: "8080"
+      DATAHUB_BASE_PATH: /
+      DATAHUB_GMS_BASE_PATH: /
+      KAFKA_SCHEMAREGISTRY_URL: "http://datahub-gms:8080/schema-registry/api/"
+      SCHEMA_REGISTRY_TYPE: INTERNAL
+      SCHEMA_REGISTRY_SYSTEM_UPDATE: "true"
+      SPRING_KAFKA_PROPERTIES_AUTO_REGISTER_SCHEMAS: "true"
+      SPRING_KAFKA_PROPERTIES_USE_LATEST_VERSION: "true"
+      USE_CONFLUENT_SCHEMA_REGISTRY: "false"
+      ENTITY_VERSIONING_ENABLED: "true"
+      PARTITIONS: "3"
+    networks:
+      - financial-net
+
+  # ── DataHub GMS (core API + embedded MAE/MCE consumers for Kafka→ES indexing) ─
+  datahub-gms:
+    image: acryldata/datahub-gms:v1.5.0.6
+    hostname: datahub-gms
+    container_name: datahub-gms
+    depends_on:
+      datahub-system-update:
+        condition: service_completed_successfully
+    environment:
+      EBEAN_DATASOURCE_URL: "jdbc:postgresql://postgres:5432/datahub"
+      EBEAN_DATASOURCE_DRIVER: "org.postgresql.Driver"
+      EBEAN_DATASOURCE_USERNAME: datahub
+      EBEAN_DATASOURCE_PASSWORD: datahub_password
+      EBEAN_DATASOURCE_HOST: postgres:5432
+      ELASTICSEARCH_HOST: search
+      ELASTICSEARCH_PORT: 9200
+      ELASTICSEARCH_PROTOCOL: http
+      ELASTICSEARCH_USE_SSL: "false"
+      ELASTICSEARCH_IMPLEMENTATION: opensearch
+      ELASTICSEARCH_INDEX_BUILDER_MAPPINGS_REINDEX: "true"
+      ELASTICSEARCH_INDEX_BUILDER_SETTINGS_REINDEX: "true"
+      ELASTICSEARCH_LIMIT_RESULTS_STRICT: "true"
+      ES_BULK_REFRESH_POLICY: WAIT_UNTIL
+      KAFKA_BOOTSTRAP_SERVER: kafka:19092
+      KAFKA_SCHEMAREGISTRY_URL: "http://datahub-gms:8080/schema-registry/api/"
+      GRAPH_SERVICE_IMPL: elasticsearch
+      GRAPH_SERVICE_DIFF_MODE_ENABLED: "false"
+      ENTITY_REGISTRY_CONFIG_PATH: /datahub/datahub-gms/resources/entity-registry.yml
+      METADATA_SERVICE_AUTH_ENABLED: "false"
+      DATAHUB_TOKEN_SERVICE_SIGNING_KEY: "WnEdIeTG/VVCLQqGwC/BAkqyY0k+H8NEAtWGejrBI94="
+      DATAHUB_TOKEN_SERVICE_SALT: "YouKnowNothingJohnSnow"
+      DATAHUB_UPGRADE_HISTORY_KAFKA_CONSUMER_GROUP_ID: generic-duhe-consumer-job-client-gms
+      SCHEMA_REGISTRY_TYPE: INTERNAL
+      SPRING_KAFKA_PROPERTIES_AUTO_REGISTER_SCHEMAS: "true"
+      SPRING_KAFKA_PROPERTIES_USE_LATEST_VERSION: "true"
+      USE_CONFLUENT_SCHEMA_REGISTRY: "false"
+      MAE_CONSUMER_ENABLED: "true"
+      MCE_CONSUMER_ENABLED: "true"
+      PE_CONSUMER_ENABLED: "true"
+      ENTITY_SERVICE_ENABLE_RETENTION: "true"
+      ENTITY_VERSIONING_ENABLED: "true"
+      UI_INGESTION_ENABLED: "true"
+      ALTERNATE_MCP_VALIDATION: "true"
+      CONFIG_ENTITY_REGISTRY_USE_OPTIMIZED_LOADING: "true"
+      EXTRACT_JAR_ENABLED: "true"
+      STRICT_URN_VALIDATION_ENABLED: "true"
+      SEARCH_BAR_API_VARIANT: SEARCH_ACROSS_ENTITIES
+      POLICY_CACHE_REFRESH_INTERVAL_SECONDS: "120"
+      DATAHUB_SERVER_TYPE: quickstart
+      DATAHUB_TELEMETRY_ENABLED: "false"
+      DATAHUB_BASE_PATH: /
+      DATAHUB_GMS_BASE_PATH: /
+      SHOW_HOME_PAGE_REDESIGN: "true"
+      SHOW_INGESTION_PAGE_REDESIGN: "true"
+      SHOW_SEARCH_BAR_AUTOCOMPLETE_REDESIGN: "true"
+      SHOW_HAS_SIBLINGS_FILTER: "true"
+      THEME_V2_DEFAULT: "true"
+      DATAHUB_EMIT_MODE: SYNC_PRIMARY
+    ports:
+      - "8089:8080"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sS --fail http://datahub-gms:8080/health"]
+      interval: 5s
+      timeout: 10s
+      retries: 20
+      start_period: 90s
+    networks:
+      - financial-net
+
+  # ── DataHub Actions (ingestion executor — required for UI-triggered ingestion) ─
+  datahub-actions:
+    image: acryldata/datahub-actions:v0.0.15
+    hostname: actions
+    container_name: datahub-actions
+    depends_on:
+      datahub-gms:
+        condition: service_healthy
+    environment:
+      DATAHUB_GMS_HOST: datahub-gms
+      DATAHUB_GMS_PORT: "8080"
+      DATAHUB_GMS_PROTOCOL: http
+      DATAHUB_SYSTEM_CLIENT_ID: __datahub_system
+      DATAHUB_SYSTEM_CLIENT_SECRET: JohnSnowKnowsNothing
+      KAFKA_BOOTSTRAP_SERVER: kafka:19092
+      KAFKA_PROPERTIES_SECURITY_PROTOCOL: PLAINTEXT
+      SCHEMA_REGISTRY_URL: "http://datahub-gms:8080/schema-registry/api/"
+      METADATA_AUDIT_EVENT_NAME: MetadataAuditEvent_v4
+      METADATA_CHANGE_LOG_VERSIONED_TOPIC_NAME: MetadataChangeLog_Versioned_v1
+    networks:
+      - financial-net
+
+  # ── DataHub Frontend (React UI) ──────────────────────────────────────────────
+  datahub-frontend:
+    image: acryldata/datahub-frontend-react:v1.5.0.6
+    hostname: datahub-frontend-react
+    container_name: datahub-frontend-react
+    depends_on:
+      datahub-gms:
+        condition: service_healthy
+    ports:
+      - "9002:9002"
+    environment:
+      DATAHUB_GMS_HOST: datahub-gms
+      DATAHUB_GMS_PORT: "8080"
+      DATAHUB_SECRET: "YouKnowNothing"
+      DATAHUB_APP_VERSION: "v1.5.0.6"
+      DATAHUB_PLAY_MEM_BUFFER_SIZE: "10MB"
+      DATAHUB_TRACKING_TOPIC: DataHubUsageEvent_v1
+      KAFKA_BOOTSTRAP_SERVER: kafka:19092
+      ELASTIC_CLIENT_HOST: search
+      ELASTIC_CLIENT_PORT: "9200"
+      DATAHUB_BASE_PATH: /
+      DATAHUB_GMS_BASE_PATH: /
+      THEME_V2_DEFAULT: "true"
+    networks:
+      - financial-net
+
+networks:
+  financial-net:
+    driver: bridge
